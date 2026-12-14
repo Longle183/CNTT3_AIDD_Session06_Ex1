@@ -8,24 +8,101 @@ const send = (response, status, body) => {
 
 createServer(async (request, response) => {
   const url = new URL(request.url, 'http://localhost');
+
   if (request.method === 'GET' && url.pathname === '/api/rooms') {
-    return send(response, 200, db.prepare('SELECT * FROM rooms').all());
+    const rooms = db.prepare('SELECT id, name, capacity FROM rooms ORDER BY id ASC').all();
+    const date = url.searchParams.get('date');
+    if (!date) {
+      return send(response, 200, rooms);
+    }
+    const bookingsByDate = db
+      .prepare(
+        "SELECT id, room_id, start_time, end_time, title, owner FROM bookings WHERE date = ? AND status != 'cancelled' ORDER BY start_time ASC",
+      )
+      .all(date);
+    const roomsWithBookings = rooms.map((room) => ({
+      ...room,
+      bookings: bookingsByDate
+        .filter((booking) => booking.room_id === room.id)
+        .map((booking) => ({
+          id: booking.id,
+          startTime: booking.start_time,
+          endTime: booking.end_time,
+          title: booking.title,
+          owner: booking.owner,
+        })),
+    }));
+    return send(response, 200, roomsWithBookings);
   }
+
+  if (request.method === 'GET' && url.pathname === '/api/bookings') {
+    const owner = url.searchParams.get('owner');
+    const date = url.searchParams.get('date');
+    const conditions = [];
+    const params = [];
+    if (owner) {
+      conditions.push('b.owner = ?');
+      params.push(owner);
+    }
+    if (date) {
+      conditions.push('b.date = ?');
+      params.push(date);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = db
+      .prepare(
+        `SELECT b.id, b.room_id AS roomId, r.name AS roomName, b.owner, b.title, b.date,
+                b.start_time AS startTime, b.end_time AS endTime, b.status
+         FROM bookings b
+         JOIN rooms r ON r.id = b.room_id
+         ${whereClause}
+         ORDER BY CASE WHEN b.status = 'booked' THEN 0 ELSE 1 END, b.date ASC, b.start_time ASC, b.id ASC`,
+      )
+      .all(...params);
+    return send(response, 200, rows);
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/bookings') {
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const {roomId, owner, title, date, startTime, endTime} = JSON.parse(raw);
-    if (!roomId || !owner || !title || !date || !startTime || !endTime || endTime <= startTime) {
+    const trimmedTitle = typeof title === 'string' ? title.trim() : '';
+    if (!roomId || !owner || !trimmedTitle || !date || !startTime || !endTime || endTime <= startTime) {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
     const clash = db
-      .prepare('SELECT id FROM bookings WHERE room_id = ? AND date = ? AND start_time < ? AND end_time > ?')
+      .prepare(
+        "SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status != 'cancelled' AND start_time < ? AND end_time > ?",
+      )
       .get(roomId, date, endTime, startTime);
     if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
-    db.prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)').run(
-      roomId, owner, title, date, startTime, endTime,
-    );
+    db.prepare(
+      "INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')",
+    ).run(roomId, owner, trimmedTitle, date, startTime, endTime);
     return send(response, 201, {ok: true});
   }
+
+  const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
+  if ((request.method === 'PATCH' || request.method === 'POST') && cancelMatch) {
+    const bookingId = Number(cancelMatch[1]);
+    const existing = db.prepare('SELECT id, status FROM bookings WHERE id = ?').get(bookingId);
+    if (!existing) {
+      return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
+    }
+    if (existing.status !== 'cancelled') {
+      db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
+    }
+    const updated = db
+      .prepare(
+        `SELECT b.id, b.room_id AS roomId, r.name AS roomName, b.owner, b.title, b.date,
+                b.start_time AS startTime, b.end_time AS endTime, b.status
+         FROM bookings b
+         JOIN rooms r ON r.id = b.room_id
+         WHERE b.id = ?`,
+      )
+      .get(bookingId);
+    return send(response, 200, {ok: true, booking: updated});
+  }
+
   return send(response, 404, {error: 'Không tìm thấy'});
 }).listen(5191, () => console.log('API: http://localhost:5191'));
